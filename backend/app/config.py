@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     aws_region: str = "us-east-1"
     bedrock_model_id: str = "anthropic.claude-sonnet-4-6-20251001-v2:0"
     bedrock_embedding_model_id: str = "amazon.titan-embed-text-v2:0"
-    embedding_provider: Literal["anthropic", "bedrock", "openai"] = "bedrock"
+    embedding_provider: Literal["bedrock", "openai"] = "bedrock"
     openai_api_key: str = ""
     github_token: str = ""
     data_dir: str = "./data"

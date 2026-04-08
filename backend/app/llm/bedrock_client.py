@@ -1,6 +1,9 @@
 import json
 import asyncio
+import queue
+import threading
 import boto3
+import botocore.exceptions
 from typing import AsyncIterator
 from app.llm.base import LLMClient, EmbeddingClient, LLMResponse
 from app.config import settings
@@ -10,10 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 def _make_boto3_client(service: str):
-    kwargs = dict(
-        service_name=service,
-        region_name=settings.aws_region,
-    )
+    kwargs = dict(service_name=service, region_name=settings.aws_region)
     if settings.aws_access_key_id:
         kwargs["aws_access_key_id"] = settings.aws_access_key_id
     if settings.aws_secret_access_key:
@@ -37,16 +37,21 @@ class BedrockClient(LLMClient):
 
     async def complete(self, prompt: str, system: str = "", max_tokens: int = 4096, temperature: float = 0.2) -> LLMResponse:
         body = self._build_body(prompt, system, max_tokens, temperature)
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            lambda: self._bedrock.invoke_model(
-                modelId=self._model_id,
-                contentType="application/json",
-                accept="application/json",
-                body=body,
+        loop = asyncio.get_running_loop()
+        try:
+            response = await loop.run_in_executor(
+                None,
+                lambda: self._bedrock.invoke_model(
+                    modelId=self._model_id,
+                    contentType="application/json",
+                    accept="application/json",
+                    body=body,
+                )
             )
-        )
+        except botocore.exceptions.ClientError as e:
+            code = e.response["Error"]["Code"]
+            logger.error(f"Bedrock ClientError ({code}): {e}")
+            raise RuntimeError(f"Bedrock error ({code}): {e}") from e
         result = json.loads(response["body"].read())
         return LLMResponse(
             text=result["content"][0]["text"],
@@ -55,21 +60,41 @@ class BedrockClient(LLMClient):
         )
 
     async def stream(self, prompt: str, system: str = "", max_tokens: int = 4096) -> AsyncIterator[str]:
+        """Stream tokens from Bedrock. Consumes the response body in a thread to avoid blocking."""
         body = self._build_body(prompt, system, max_tokens, 0.2)
-        loop = asyncio.get_event_loop()
-        response = await loop.run_in_executor(
-            None,
-            lambda: self._bedrock.invoke_model_with_response_stream(
-                modelId=self._model_id,
-                contentType="application/json",
-                accept="application/json",
-                body=body,
-            )
-        )
-        for event in response["body"]:
-            chunk = json.loads(event["chunk"]["bytes"])
-            if chunk.get("type") == "content_block_delta":
-                yield chunk["delta"].get("text", "")
+        loop = asyncio.get_running_loop()
+        token_queue: queue.Queue = queue.Queue()
+        _SENTINEL = object()
+
+        def _consume():
+            try:
+                resp = self._bedrock.invoke_model_with_response_stream(
+                    modelId=self._model_id,
+                    contentType="application/json",
+                    accept="application/json",
+                    body=body,
+                )
+                for event in resp["body"]:
+                    chunk = json.loads(event["chunk"]["bytes"])
+                    if chunk.get("type") == "content_block_delta":
+                        text = chunk["delta"].get("text", "")
+                        if text:
+                            token_queue.put(text)
+            except botocore.exceptions.ClientError as e:
+                token_queue.put(e)
+            finally:
+                token_queue.put(_SENTINEL)
+
+        thread = threading.Thread(target=_consume, daemon=True)
+        thread.start()
+
+        while True:
+            item = await loop.run_in_executor(None, token_queue.get)
+            if item is _SENTINEL:
+                break
+            if isinstance(item, Exception):
+                raise RuntimeError(f"Bedrock stream error: {item}") from item
+            yield item
 
 
 class BedrockEmbeddingClient(EmbeddingClient):
@@ -78,17 +103,21 @@ class BedrockEmbeddingClient(EmbeddingClient):
         self._model_id = settings.bedrock_embedding_model_id
 
     async def embed(self, text: str) -> list[float]:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         body = json.dumps({"inputText": text[:8000]})
-        response = await loop.run_in_executor(
-            None,
-            lambda: self._bedrock.invoke_model(
-                modelId=self._model_id,
-                contentType="application/json",
-                accept="application/json",
-                body=body,
+        try:
+            response = await loop.run_in_executor(
+                None,
+                lambda: self._bedrock.invoke_model(
+                    modelId=self._model_id,
+                    contentType="application/json",
+                    accept="application/json",
+                    body=body,
+                )
             )
-        )
+        except botocore.exceptions.ClientError as e:
+            code = e.response["Error"]["Code"]
+            raise RuntimeError(f"Bedrock embedding error ({code})") from e
         result = json.loads(response["body"].read())
         return result["embedding"]
 

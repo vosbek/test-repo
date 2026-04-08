@@ -20,6 +20,8 @@ def get_embedding_client() -> EmbeddingClient:
     if settings.embedding_provider == "openai":
         from app.llm.openai_embeddings import OpenAIEmbeddingClient
         return OpenAIEmbeddingClient()
-    # Default: bedrock
-    from app.llm.bedrock_client import BedrockEmbeddingClient
-    return BedrockEmbeddingClient()
+    raise ValueError(
+        f"Unsupported embedding_provider: '{settings.embedding_provider}'. "
+        "Valid values: 'bedrock', 'openai'. "
+        "Set EMBEDDING_PROVIDER in your .env file."
+    )
